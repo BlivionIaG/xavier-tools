@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# xavier-video — Hardware video encode / decode / transcode CLI for Jetson AGX Xavier.
+# Uses ffmpeg for container mux/demux/scaling/audio-copy and /usr/local/bin/xavier-nvcodec
+# (isolated R36.5.2 Tegra V4L2 M2M + VIC runtime) for hardware NVENC / NVDEC.
+
+NVCODEC="${XAVIER_NVCODEC:-xavier-nvcodec}"
+FFMPEG="${XAVIER_FFMPEG:-ffmpeg}"
+FFPROBE="${XAVIER_FFPROBE:-ffprobe}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  xavier-video probe
+  xavier-video bench [--codec h264|hevc|vp9] [--width W] [--height H] [--frames N] [--fps FPS] [--bitrate BPS]
+  xavier-video encode --in INPUT --out OUTPUT [--codec h264|hevc|vp9] [--width W] [--height H] [--fps FPS] [--bitrate BPS] [--gop GOP] [--rc vbr|cbr]
+  xavier-video decode --in INPUT --out OUTPUT [--codec auto|h264|hevc|vp9|vp8|mpeg2|mpeg4] [--pixfmt yuv420p|nv12]
+  xavier-video transcode --in INPUT --out OUTPUT [--codec h264|hevc|vp9] [--width W] [--height H] [--bitrate BPS] [--gop GOP] [--rc vbr|cbr]
+
+Notes:
+  - Container formats (.mp4, .mkv, .webm, .ts, .mov) are muxed/demuxed by ffmpeg while pixel streams
+    pass through hardware NVDEC / NVENC via FIFO pipes (audio streams are copied when possible).
+  - Requires /usr/local/bin/xavier-nvcodec and /opt/xavier-media/r36/lib.
+EOF
+}
+
+require_tools() {
+    command -v "$NVCODEC" >/dev/null 2>&1 || { echo "error: $NVCODEC not found" >&2; exit 1; }
+    command -v "$FFMPEG" >/dev/null 2>&1 || { echo "error: $FFMPEG not found" >&2; exit 1; }
+    command -v "$FFPROBE" >/dev/null 2>&1 || { echo "error: $FFPROBE not found" >&2; exit 1; }
+}
+
+bs_ext_for_codec() {
+    case "$1" in
+        h264) echo "h264" ;;
+        hevc|h265) echo "hevc" ;;
+        vp9|vp8) echo "ivf" ;;
+        *) echo "raw" ;;
+    esac
+}
+
+normalize_codec() {
+    case "${1,,}" in
+        h264|avc) echo "h264" ;;
+        hevc|h265) echo "hevc" ;;
+        vp9) echo "vp9" ;;
+        vp8) echo "vp8" ;;
+        mpeg2|mpeg2video) echo "mpeg2" ;;
+        mpeg4) echo "mpeg4" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+probe_stream() {
+    local input="$1"
+    "$FFPROBE" -v error -select_streams v:0 \
+        -show_entries stream=codec_name,width,height,avg_frame_rate \
+        -of default=noprint_wrappers=1 "$input"
+}
+
+parse_fps() {
+    local rate="$1"
+    awk -v r="$rate" 'BEGIN {
+        n = split(r, a, "/");
+        if (n == 2 && a[2] + 0 > 0) {
+            v = (a[1] + 0) / (a[2] + 0);
+        } else {
+            v = r + 0;
+        }
+        if (v < 1 || v > 240) v = 30;
+        printf "%.0f", v;
+    }'
+}
+
+_CLEANUP_DIRS=()
+cleanup_workdirs() {
+    local d
+    for d in "${_CLEANUP_DIRS[@]:-}"; do
+        [[ -n "$d" ]] && rm -rf -- "$d"
+    done
+}
+trap cleanup_workdirs EXIT
+
+make_workdir() {
+    local __var="$1"
+    local d
+    d="$(mktemp -d "${TMPDIR:-/tmp}/xavier-video.XXXXXX")"
+    _CLEANUP_DIRS+=("$d")
+    printf -v "$__var" '%s' "$d"
+}
+
+cmd_probe() {
+    exec "$NVCODEC" probe
+}
+
+cmd_bench() {
+    exec "$NVCODEC" bench "$@"
+}
+
+cmd_encode() {
+    local in="" out="" codec="h264" width=0 height=0 fps=0 bitrate=8000000 gop=60 rc="vbr"
+    while (($#)); do
+        case "$1" in
+            --in) in="$2"; shift 2 ;;
+            --out) out="$2"; shift 2 ;;
+            --codec) codec="$(normalize_codec "$2")"; shift 2 ;;
+            --width) width="$2"; shift 2 ;;
+            --height) height="$2"; shift 2 ;;
+            --fps) fps="$2"; shift 2 ;;
+            --bitrate) bitrate="$2"; shift 2 ;;
+            --gop) gop="$2"; shift 2 ;;
+            --rc) rc="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "unknown option: $1" >&2; exit 2 ;;
+        esac
+    done
+    [[ -n "$in" && -n "$out" ]] || { usage; exit 2; }
+    require_tools
+
+    local src_info src_w=0 src_h=0 src_fps=30
+    src_info="$(probe_stream "$in")"
+    src_w="$(awk -F= '/^width=/{print $2; exit}' <<<"$src_info")"
+    src_h="$(awk -F= '/^height=/{print $2; exit}' <<<"$src_info")"
+    src_fps="$(parse_fps "$(awk -F= '/^avg_frame_rate=/{print $2; exit}' <<<"$src_info")")"
+    ((width > 0)) || width="$src_w"
+    ((height > 0)) || height="$src_h"
+    ((fps > 0)) || fps="$src_fps"
+    ((width > 0 && height > 0)) || { echo "error: could not detect video dimensions for $in" >&2; exit 1; }
+
+    local workdir ext raw_bs yuv_fifo
+    make_workdir workdir
+    ext="$(bs_ext_for_codec "$codec")"
+    raw_bs="$workdir/encoded.$ext"
+    yuv_fifo="$workdir/in.yuv"
+    mkfifo "$yuv_fifo"
+
+    local vf_opt=()
+    if ((width != src_w || height != src_h)); then
+        vf_opt=(-vf "scale=${width}:${height}:flags=bicubic")
+    fi
+
+    "$NVCODEC" encode --codec "$codec" --width "$width" --height "$height" \
+        --fps "$fps" --bitrate "$bitrate" --gop "$gop" --rc "$rc" --pixfmt yuv420p \
+        --in "$yuv_fifo" --out "$raw_bs" &
+    local enc_pid=$!
+
+    local ff_rc=0
+    "$FFMPEG" -nostdin -hide_banner -loglevel error -y -i "$in" \
+        -an -sn -dn "${vf_opt[@]}" -pix_fmt yuv420p -f rawvideo "$yuv_fifo" || ff_rc=$?
+
+    local nv_rc=0
+    wait "$enc_pid" || nv_rc=$?
+    ((ff_rc == 0 && nv_rc == 0)) || { echo "error: hardware encode failed (ffmpeg=$ff_rc nvcodec=$nv_rc)" >&2; exit 1; }
+
+    if [[ "$out" == *.h264 || "$out" == *.264 || "$out" == *.hevc || "$out" == *.h265 || "$out" == *.ivf ]]; then
+        cp -f "$raw_bs" "$out"
+    else
+        local mux_args=(-hide_banner -loglevel error -y -r "$fps" -i "$raw_bs")
+        local mux_flags=()
+        [[ "$out" != *.webm && "$out" != *.mkv ]] && mux_flags=(-movflags +faststart)
+        local has_audio
+        has_audio="$("$FFPROBE" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$in" | head -n1 || true)"
+        if [[ -n "$has_audio" && "$out" != *.webm ]]; then
+            "$FFMPEG" "${mux_args[@]}" -i "$in" -map 0:v:0 -map 1:a? -c:v copy -c:a copy "${mux_flags[@]}" "$out"
+        else
+            "$FFMPEG" "${mux_args[@]}" -map 0:v:0 -c:v copy "${mux_flags[@]}" "$out"
+        fi
+    fi
+}
+
+cmd_decode() {
+    local in="" out="" codec="auto" pixfmt="yuv420p"
+    while (($#)); do
+        case "$1" in
+            --in) in="$2"; shift 2 ;;
+            --out) out="$2"; shift 2 ;;
+            --codec) codec="$(normalize_codec "$2")"; shift 2 ;;
+            --pixfmt) pixfmt="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "unknown option: $1" >&2; exit 2 ;;
+        esac
+    done
+    [[ -n "$in" && -n "$out" ]] || { usage; exit 2; }
+    require_tools
+
+    local src_info src_codec
+    src_info="$(probe_stream "$in")"
+    src_codec="$(normalize_codec "$(awk -F= '/^codec_name=/{print $2; exit}' <<<"$src_info")")"
+    [[ "$codec" == "auto" ]] && codec="$src_codec"
+    [[ -n "$codec" ]] || { echo "error: could not detect video codec for $in" >&2; exit 1; }
+
+    if [[ "$in" == *.h264 || "$in" == *.264 || "$in" == *.hevc || "$in" == *.h265 || "$in" == *.ivf ]]; then
+        exec "$NVCODEC" decode --codec "$codec" --pixfmt "$pixfmt" --in "$in" --out "$out"
+    fi
+
+    local workdir bs_fifo mux_fmt bsf_opt=()
+    make_workdir workdir
+    bs_fifo="$workdir/stream.raw"
+    mkfifo "$bs_fifo"
+
+    case "$codec" in
+        h264) mux_fmt="h264"; bsf_opt=(-bsf:v h264_mp4toannexb) ;;
+        hevc) mux_fmt="hevc"; bsf_opt=(-bsf:v hevc_mp4toannexb) ;;
+        vp9|vp8) mux_fmt="ivf" ;;
+        *) echo "error: unsupported container demux codec '$codec' for hardware decode" >&2; exit 1 ;;
+    esac
+
+    "$NVCODEC" decode --codec "$codec" --pixfmt "$pixfmt" --in "$bs_fifo" --out "$out" &
+    local dec_pid=$!
+
+    local ff_rc=0
+    "$FFMPEG" -hide_banner -loglevel error -y -i "$in" -an -sn -dn -c:v copy "${bsf_opt[@]}" -f "$mux_fmt" "$bs_fifo" || ff_rc=$?
+
+    local nv_rc=0
+    wait "$dec_pid" || nv_rc=$?
+    ((ff_rc == 0 && nv_rc == 0)) || { echo "error: hardware decode failed (ffmpeg=$ff_rc nvcodec=$nv_rc)" >&2; exit 1; }
+}
+
+cmd_transcode() {
+    local in="" out="" codec="h264" width=0 height=0 fps=0 bitrate=8000000 gop=60 rc="vbr"
+    while (($#)); do
+        case "$1" in
+            --in) in="$2"; shift 2 ;;
+            --out) out="$2"; shift 2 ;;
+            --codec) codec="$(normalize_codec "$2")"; shift 2 ;;
+            --width) width="$2"; shift 2 ;;
+            --height) height="$2"; shift 2 ;;
+            --fps) fps="$2"; shift 2 ;;
+            --bitrate) bitrate="$2"; shift 2 ;;
+            --gop) gop="$2"; shift 2 ;;
+            --rc) rc="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "unknown option: $1" >&2; exit 2 ;;
+        esac
+    done
+    [[ -n "$in" && -n "$out" ]] || { usage; exit 2; }
+    require_tools
+
+    local src_info src_codec src_w src_h src_fps
+    src_info="$(probe_stream "$in")"
+    src_codec="$(normalize_codec "$(awk -F= '/^codec_name=/{print $2; exit}' <<<"$src_info")")"
+    src_w="$(awk -F= '/^width=/{print $2; exit}' <<<"$src_info")"
+    src_h="$(awk -F= '/^height=/{print $2; exit}' <<<"$src_info")"
+    src_fps="$(parse_fps "$(awk -F= '/^avg_frame_rate=/{print $2; exit}' <<<"$src_info")")"
+    ((width > 0)) || width="$src_w"
+    ((height > 0)) || height="$src_h"
+    ((fps > 0)) || fps="$src_fps"
+    ((width > 0 && height > 0)) || { echo "error: could not inspect $in" >&2; exit 1; }
+
+    case "$src_codec" in
+        h264|hevc|vp9|vp8) ;;
+        *)
+            # Fall back to encode path (ffmpeg demux/sw decode -> hardware encode) for unsupported input codecs.
+            exec "$0" encode --in "$in" --out "$out" --codec "$codec" --width "$width" --height "$height" \
+                --fps "$fps" --bitrate "$bitrate" --gop "$gop" --rc "$rc"
+            ;;
+    esac
+
+    local workdir bs_in bs_out yuv_raw yuv_enc ext
+    make_workdir workdir
+    ext="$(bs_ext_for_codec "$codec")"
+    bs_in="$workdir/in.bs"
+    yuv_raw="$workdir/dec.yuv"
+    yuv_enc="$workdir/enc.yuv"
+    bs_out="$workdir/out.$ext"
+    mkfifo "$bs_in" "$yuv_raw"
+
+    local mux_fmt bsf_opt=()
+    case "$src_codec" in
+        h264) mux_fmt="h264"; bsf_opt=(-bsf:v h264_mp4toannexb) ;;
+        hevc) mux_fmt="hevc"; bsf_opt=(-bsf:v hevc_mp4toannexb) ;;
+        vp9|vp8) mux_fmt="ivf" ;;
+    esac
+
+    # Step 1+2: ffmpeg demux -> NVDEC -> raw YUV (scaled if requested before NVENC)
+    "$NVCODEC" decode --codec "$src_codec" --pixfmt yuv420p --in "$bs_in" --out "$yuv_raw" &
+    local dec_pid=$!
+
+    local scale_pid="" enc_in="$yuv_raw"
+    if ((width != src_w || height != src_h)); then
+        mkfifo "$yuv_enc"
+        enc_in="$yuv_enc"
+        "$FFMPEG" -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuv420p \
+            -s "${src_w}x${src_h}" -i "$yuv_raw" -vf "scale=${width}:${height}:flags=bicubic" \
+            -pix_fmt yuv420p -f rawvideo "$yuv_enc" &
+        scale_pid=$!
+    fi
+
+    "$NVCODEC" encode --codec "$codec" --width "$width" --height "$height" \
+        --fps "$fps" --bitrate "$bitrate" --gop "$gop" --rc "$rc" --pixfmt yuv420p \
+        --in "$enc_in" --out "$bs_out" &
+    local enc_pid=$!
+
+    local demux_rc=0 dec_rc=0 scale_rc=0 enc_rc=0
+    "$FFMPEG" -hide_banner -loglevel error -y -i "$in" -an -sn -dn -c:v copy "${bsf_opt[@]}" -f "$mux_fmt" "$bs_in" || demux_rc=$?
+    wait "$dec_pid" || dec_rc=$?
+    if [[ -n "$scale_pid" ]]; then
+        wait "$scale_pid" || scale_rc=$?
+    fi
+    wait "$enc_pid" || enc_rc=$?
+    ((demux_rc == 0 && dec_rc == 0 && scale_rc == 0 && enc_rc == 0)) || {
+        echo "error: hardware transcode failed (demux=$demux_rc dec=$dec_rc scale=$scale_rc enc=$enc_rc)" >&2
+        exit 1
+    }
+
+    local has_audio mux_flags=()
+    has_audio="$("$FFPROBE" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$in" | head -n1 || true)"
+    [[ "$out" != *.webm && "$out" != *.mkv ]] && mux_flags=(-movflags +faststart)
+    if [[ -n "$has_audio" && "$out" != *.webm ]]; then
+        "$FFMPEG" -hide_banner -loglevel error -y -r "$fps" -i "$bs_out" -i "$in" \
+            -map 0:v:0 -map 1:a? -c:v copy -c:a copy "${mux_flags[@]}" "$out"
+    else
+        "$FFMPEG" -hide_banner -loglevel error -y -r "$fps" -i "$bs_out" \
+            -map 0:v:0 -c:v copy "${mux_flags[@]}" "$out"
+    fi
+}
+
+sub="${1:-}"
+[[ -n "$sub" ]] || { usage; exit 2; }
+shift
+case "$sub" in
+    probe) cmd_probe "$@" ;;
+    bench) cmd_bench "$@" ;;
+    encode) cmd_encode "$@" ;;
+    decode) cmd_decode "$@" ;;
+    transcode) cmd_transcode "$@" ;;
+    -h|--help|help) usage ;;
+    *) echo "unknown subcommand: $sub" >&2; usage; exit 2 ;;
+esac

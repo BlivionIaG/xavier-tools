@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# xavier-fancontrol - Thermal curve fan controller & auto-restore wrapper for Jetson AGX Xavier.
+#
+# Usage:
+#   xavier-fancontrol [--sysfs-root DIR] [--conf FILE] [--state-file FILE] [-q|--quiet] status [--json]
+#   xavier-fancontrol [--sysfs-root DIR] [--conf FILE] [-q|--quiet] <auto|quiet|balanced|cool|max> [--persist] [--dry-run]
+#   xavier-fancontrol [--sysfs-root DIR] [--conf FILE] [--state-file FILE] [-q|--quiet] daemon [--mode MODE] [--interval SECS] [--once] [--dry-run]
+set -euo pipefail
+
+PROG=$(basename "$0")
+SYSFS_ROOT=/sys
+POWER_CONF=${XAVIER_POWER_CONF:-/etc/xavier/power.conf}
+STATE_FILE=${XAVIER_FAN_STATE:-/run/xavier-fancontrol.state}
+QUIET=0
+
+FAILSAFE_MC=82000
+HYST_MC=3000
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+say() { ((QUIET)) || echo "$PROG: $*"; }
+rd() { cat "$1" 2>/dev/null || true; }
+
+usage() {
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while (($#)); do
+  case $1 in
+    --sysfs-root) (($# >= 2)) || die "--sysfs-root needs a path"; SYSFS_ROOT=${2%/}; shift 2 ;;
+    --conf) (($# >= 2)) || die "--conf needs a path"; POWER_CONF=$2; shift 2 ;;
+    --state-file) (($# >= 2)) || die "--state-file needs a path"; STATE_FILE=$2; shift 2 ;;
+    -q | --quiet) QUIET=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+cmd=${1:-status}
+(($#)) && shift || true
+
+find_pwmfan() {
+  local h
+  for h in "$SYSFS_ROOT"/class/hwmon/hwmon*; do
+    [[ -d $h ]] || continue
+    [[ $(rd "$h/name") == pwmfan ]] && { echo "$h"; return 0; }
+  done
+  return 1
+}
+
+read_max_temp_mc() {
+  local tz tt tv max_mc="" max_src="none"
+  for tz in "$SYSFS_ROOT"/class/thermal/thermal_zone*; do
+    [[ -d $tz ]] || continue
+    tt=$(rd "$tz/type")
+    case $tt in
+      CPU-therm | GPU-therm | AUX-therm | PMIC-Die | AO-therm) ;;
+      *) continue ;;
+    esac
+    tv=$(rd "$tz/temp")
+    [[ $tv =~ ^-?[0-9]+$ ]] || continue
+    if [[ -z $max_mc ]] || ((tv > max_mc)); then
+      max_mc=$tv
+      max_src=$tt
+    fi
+  done
+  printf '%s|%s\n' "${max_mc:-0}" "$max_src"
+}
+
+saved_fan_mode() {
+  local m="auto"
+  if [[ -r $POWER_CONF ]]; then
+    m=$(awk -F= '/^FAN_MODE=/{print $2; exit}' "$POWER_CONF" | tr -d '[:space:]' || true)
+  fi
+  [[ -n $m ]] && echo "$m" || echo "auto"
+}
+
+persist_fan_mode() {
+  local mode=$1 dir tmp
+  dir=$(dirname "$POWER_CONF")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.power.conf.XXXXXX")
+  local p_prof="MODE_15W_DESKTOP" p_aspm="default" p_media="max" p_allow="0" emc_dyn="0"
+  if [[ -r $POWER_CONF ]]; then
+    p_prof=$(awk -F= '/^POWER_PROFILE=/{print $2; exit}' "$POWER_CONF" || true)
+    p_aspm=$(awk -F= '/^POWER_ASPM=/{print $2; exit}' "$POWER_CONF" || true)
+    p_media=$(awk -F= '/^POWER_MEDIA=/{print $2; exit}' "$POWER_CONF" || true)
+    p_allow=$(awk -F= '/^POWER_ALLOW_MAXN=/{print $2; exit}' "$POWER_CONF" || true)
+    emc_dyn=$(awk -F= '/^EMC_DYNAMIC=/{print $2; exit}' "$POWER_CONF" || true)
+  fi
+  {
+    printf '# Managed by xavier-power / xavier-fancontrol\n'
+    printf 'POWER_PROFILE=%s\n' "${p_prof:-MODE_15W_DESKTOP}"
+    printf 'POWER_ASPM=%s\n' "${p_aspm:-default}"
+    printf 'POWER_MEDIA=%s\n' "${p_media:-max}"
+    printf 'POWER_ALLOW_MAXN=%s\n' "${p_allow:-0}"
+    printf 'FAN_MODE=%s\n' "$mode"
+    printf 'EMC_DYNAMIC=%s\n' "${emc_dyn:-0}"
+  } >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$POWER_CONF"
+  say "saved FAN_MODE=$mode -> $POWER_CONF"
+}
+
+curve_points_for_mode() {
+  case $1 in
+    quiet) echo "0:0 52000:64 62000:115 72000:180 82000:255" ;;
+    balanced) echo "0:0 45000:80 55000:135 65000:195 75000:225 82000:255" ;;
+    cool) echo "0:70 40000:120 50000:170 60000:215 70000:255" ;;
+    *) die "unknown fan curve '$1'" ;;
+  esac
+}
+
+eval_curve_with_hyst() { # $1=mode $2=temp_mc $3=prev_idx -> prints "new_idx|pwm|reason"
+  local mode=$1 temp_mc=$2 prev_idx=${3:--1}
+  local pts=() th=() pw=() p i
+  read -ra pts <<<"$(curve_points_for_mode "$mode")"
+  for p in "${pts[@]}"; do
+    th+=("${p%%:*}")
+    pw+=("${p##*:}")
+  done
+  local last=$((${#pts[@]} - 1))
+
+  if ((temp_mc >= FAILSAFE_MC)); then
+    printf '%s|%s|failsafe>=82C\n' "$last" 255
+    return 0
+  fi
+
+  local up_idx=0
+  for ((i = 0; i <= last; i++)); do
+    ((temp_mc >= th[i])) && up_idx=$i
+  done
+
+  local new_idx=$up_idx reason="curve"
+  if ((prev_idx >= 0 && up_idx < prev_idx)); then
+    ((prev_idx > last)) && prev_idx=$last
+    new_idx=$prev_idx
+    while ((new_idx > up_idx && temp_mc <= th[new_idx] - HYST_MC)); do
+      new_idx=$((new_idx - 1))
+    done
+    ((new_idx > up_idx)) && reason="hysteresis-hold"
+  fi
+  printf '%s|%s|%s\n' "$new_idx" "${pw[new_idx]}" "$reason"
+}
+
+write_fan_sysfs() {
+  local path=$1 val=$2 dry=$3
+  if ((dry)); then
+    say "[dry-run] write '$val' -> $path"
+    return 0
+  fi
+  printf '%s\n' "$val" >"$path" || die "failed writing '$val' to $path"
+}
+
+apply_tick() { # $1=mode $2=dry [$3=prev_idx]
+  local mode=$1 dry=$2 prev_idx=${3:--1}
+  local hm temp_info max_mc max_src
+  hm=$(find_pwmfan) || die "pwmfan hwmon node not found under $SYSFS_ROOT"
+  temp_info=$(read_max_temp_mc)
+  IFS='|' read -r max_mc max_src <<<"$temp_info"
+
+  # Thermal failsafe overrides even 'auto' if >= 82 C
+  if ((max_mc >= FAILSAFE_MC)); then
+    write_fan_sysfs "$hm/pwm1_enable" 1 "$dry"
+    write_fan_sysfs "$hm/pwm1" 255 "$dry"
+    ((dry)) || printf '%s|%s\n' "$mode" 99 >"$STATE_FILE" 2>/dev/null || true
+    say "FAILSAFE active (${max_src}=$((max_mc / 1000))C >= 82C): pwm1=255"
+    echo "99"
+    return 0
+  fi
+
+  case $mode in
+    auto)
+      write_fan_sysfs "$hm/pwm1_enable" 2 "$dry"
+      ((dry)) || rm -f "$STATE_FILE" 2>/dev/null || true
+      say "mode=auto pwm1_enable=2 (${max_src}=$((max_mc / 1000))C)"
+      echo "-1"
+      ;;
+    max)
+      write_fan_sysfs "$hm/pwm1_enable" 1 "$dry"
+      write_fan_sysfs "$hm/pwm1" 255 "$dry"
+      ((dry)) || rm -f "$STATE_FILE" 2>/dev/null || true
+      say "mode=max pwm1=255 (${max_src}=$((max_mc / 1000))C)"
+      echo "-1"
+      ;;
+    quiet | balanced | cool)
+      if ((prev_idx < 0)) && [[ -r $STATE_FILE ]]; then
+        local st_mode st_idx
+        IFS='|' read -r st_mode st_idx <"$STATE_FILE" || true
+        [[ ${st_mode:-} == "$mode" && ${st_idx:-} =~ ^[0-9]+$ ]] && prev_idx=$st_idx
+      fi
+      local res new_idx pwm reason
+      res=$(eval_curve_with_hyst "$mode" "$max_mc" "$prev_idx")
+      IFS='|' read -r new_idx pwm reason <<<"$res"
+      write_fan_sysfs "$hm/pwm1_enable" 1 "$dry"
+      write_fan_sysfs "$hm/pwm1" "$pwm" "$dry"
+      if ((dry == 0)); then
+        mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+        printf '%s|%s\n' "$mode" "$new_idx" >"$STATE_FILE" 2>/dev/null || true
+      fi
+      say "mode=$mode ${max_src}=$((max_mc / 1000))C -> pwm1=$pwm (step=$new_idx, $reason)"
+      echo "$new_idx"
+      ;;
+    *) die "fan mode must be auto|quiet|balanced|cool|max (got '$mode')" ;;
+  esac
+}
+
+cmd_status() {
+  local json=0
+  while (($#)); do
+    case $1 in
+      --json) json=1; shift ;;
+      *) die "status: unknown option '$1'" ;;
+    esac
+  done
+  local hm p1="-1" pe="-1" max_mc max_src cfg_mode
+  if hm=$(find_pwmfan); then
+    p1=$(rd "$hm/pwm1"); [[ $p1 =~ ^[0-9]+$ ]] || p1=-1
+    pe=$(rd "$hm/pwm1_enable"); [[ $pe =~ ^[0-9]+$ ]] || pe=-1
+  fi
+  IFS='|' read -r max_mc max_src <<<"$(read_max_temp_mc)"
+  cfg_mode=$(saved_fan_mode)
+  if ((json)); then
+    printf '{"hwmon":"%s","pwm1":%s,"pwm1_enable":%s,"max_temp_mc":%s,"max_sensor":"%s","configured_mode":"%s"}\n' \
+      "$(basename "${hm:-none}")" "$p1" "$pe" "$max_mc" "$max_src" "$cfg_mode"
+    return 0
+  fi
+  echo "=== Xavier Fan Control ==="
+  echo "  pwmfan hwmon    : ${hm:-unavailable}"
+  echo "  pwm1            : $p1"
+  echo "  pwm1_enable     : $pe (2=kernel auto, 1=manual)"
+  awk -v mc="$max_mc" -v s="$max_src" 'BEGIN { printf "  hottest sensor  : %s (%.1f C)\n", s, mc/1000.0 }'
+  echo "  configured mode : $cfg_mode ($POWER_CONF)"
+}
+
+cmd_set() {
+  local mode=$1 dry=0 persist=0
+  shift
+  while (($#)); do
+    case $1 in
+      --dry-run) dry=1; shift ;;
+      --persist) persist=1; shift ;;
+      *) die "$mode: unknown option '$1'" ;;
+    esac
+  done
+  if ((dry == 0)) && [[ $SYSFS_ROOT == /sys && $EUID -ne 0 ]]; then
+    die "fan control changes require root (use --dry-run to preview)"
+  fi
+  apply_tick "$mode" "$dry" >/dev/null
+  if ((persist && dry == 0)); then
+    persist_fan_mode "$mode"
+  fi
+}
+
+cmd_daemon() {
+  local mode="" interval=3 once=0 dry=0
+  while (($#)); do
+    case $1 in
+      --mode) (($# >= 2)) || die "--mode needs a value"; mode=$2; shift 2 ;;
+      --interval) (($# >= 2)) || die "--interval needs seconds"; interval=$2; shift 2 ;;
+      --once) once=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      *) die "daemon: unknown option '$1'" ;;
+    esac
+  done
+  [[ -n $mode ]] || mode=$(saved_fan_mode)
+  if ((dry == 0)) && [[ $SYSFS_ROOT == /sys && $EUID -ne 0 ]]; then
+    die "fancontrol daemon requires root"
+  fi
+
+  local hm=""
+  hm=$(find_pwmfan) || die "pwmfan hwmon node not found under $SYSFS_ROOT"
+  _FAN_HM=$hm
+  _FAN_DRY=$dry
+  _FAN_STATE=$STATE_FILE
+  restore_auto() {
+    if (($_FAN_DRY == 0)) && [[ -w $_FAN_HM/pwm1_enable ]]; then
+      printf '2\n' >"$_FAN_HM/pwm1_enable" 2>/dev/null || true
+    fi
+    rm -f "$_FAN_STATE" 2>/dev/null || true
+  }
+  trap 'restore_auto; exit 0' INT TERM
+  trap restore_auto EXIT
+
+  local idx=-1
+  while :; do
+    idx=$(apply_tick "$mode" "$dry" "$idx")
+    ((once)) && break
+    sleep "$interval" &
+    wait $! || break
+  done
+}
+
+case $cmd in
+  status) cmd_status "$@" ;;
+  auto | quiet | balanced | cool | max) cmd_set "$cmd" "$@" ;;
+  daemon) cmd_daemon "$@" ;;
+  *) die "unknown command '$cmd' (expected status|auto|quiet|balanced|cool|max|daemon)" ;;
+esac

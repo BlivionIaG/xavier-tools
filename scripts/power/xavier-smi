@@ -1,0 +1,709 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# xavier-smi - Open-source nvidia-smi replacement for Jetson AGX Xavier (mainline R36).
+# Reads sysfs, debugfs, and procfs telemetry (GPU devfreq, nvgpu power, EMC, INA3221 rails,
+# thermals, pwmfan, memory/CMA, CUDA version, and active /dev/nvgpu* or /dev/nvmap processes).
+#
+# Usage:
+#   xavier-smi [OPTIONS]
+#   xavier-smi [OPTIONS] --json
+#   xavier-smi [OPTIONS] --query-gpu=LIST [--format=csv[,noheader][,nounits]]
+#   xavier-smi [OPTIONS] --watch [SECS] [--count N]
+#
+# Options:
+#   --sysfs-root DIR     Override /sys root (for offline fixture testing)
+#   --debugfs-root DIR   Override debugfs root (default: <sysfs-root>/kernel/debug)
+#   --proc-root DIR      Override /proc root (default: /proc)
+#   --cuda-root DIR      Override CUDA root (default: /usr/local/cuda)
+#   --json               Emit machine-readable JSON
+#   --query-gpu=LIST     Comma-separated GPU/telemetry fields
+#   --format=FMT         Output format for --query-gpu (e.g. csv,noheader,nounits)
+#   --watch [SECS]       Refresh periodically every SECS seconds (default: 1)
+#   --count N            Bound --watch iterations to N samples
+#   -h, --help           Show this help
+set -euo pipefail
+
+PROG=$(basename "$0")
+SYSFS_ROOT=/sys
+DEBUGFS_ROOT=
+PROC_ROOT=/proc
+CUDA_ROOT=/usr/local/cuda
+CUDA_ROOT_EXPLICIT=0
+
+MODE=table
+QUERY_FIELDS=""
+FORMAT=""
+WATCH_SECS=1
+WATCH_COUNT=0
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while (($#)); do
+  case $1 in
+    --sysfs-root) (($# >= 2)) || die "--sysfs-root needs a path"; SYSFS_ROOT=${2%/}; shift 2 ;;
+    --sysfs-root=*) SYSFS_ROOT=${1#*=}; SYSFS_ROOT=${SYSFS_ROOT%/}; shift ;;
+    --debugfs-root) (($# >= 2)) || die "--debugfs-root needs a path"; DEBUGFS_ROOT=${2%/}; shift 2 ;;
+    --debugfs-root=*) DEBUGFS_ROOT=${1#*=}; DEBUGFS_ROOT=${DEBUGFS_ROOT%/}; shift ;;
+    --proc-root) (($# >= 2)) || die "--proc-root needs a path"; PROC_ROOT=${2%/}; shift 2 ;;
+    --proc-root=*) PROC_ROOT=${1#*=}; PROC_ROOT=${PROC_ROOT%/}; shift ;;
+    --cuda-root) (($# >= 2)) || die "--cuda-root needs a path"; CUDA_ROOT=${2%/}; CUDA_ROOT_EXPLICIT=1; shift 2 ;;
+    --cuda-root=*) CUDA_ROOT=${1#*=}; CUDA_ROOT=${CUDA_ROOT%/}; CUDA_ROOT_EXPLICIT=1; shift ;;
+    --json) MODE=json; shift ;;
+    --query-gpu) (($# >= 2)) || die "--query-gpu needs a field list"; MODE=query; QUERY_FIELDS=$2; shift 2 ;;
+    --query-gpu=*) MODE=query; QUERY_FIELDS=${1#*=}; shift ;;
+    --format) (($# >= 2)) || die "--format needs a value"; FORMAT=$2; shift 2 ;;
+    --format=*) FORMAT=${1#*=}; shift ;;
+    --watch)
+      MODE=watch
+      if (($# >= 2)) && [[ $2 =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        WATCH_SECS=$2
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --watch=*)
+      MODE=watch
+      WATCH_SECS=${1#*=}
+      [[ $WATCH_SECS =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--watch needs a numeric interval"
+      shift
+      ;;
+    --count)
+      (($# >= 2)) || die "--count needs a positive integer"
+      WATCH_COUNT=$2
+      [[ $WATCH_COUNT =~ ^[0-9]+$ ]] && ((WATCH_COUNT >= 1)) || die "--count must be >= 1"
+      shift 2
+      ;;
+    --count=*)
+      WATCH_COUNT=${1#*=}
+      [[ $WATCH_COUNT =~ ^[0-9]+$ ]] && ((WATCH_COUNT >= 1)) || die "--count must be >= 1"
+      shift
+      ;;
+    -h | --help) usage; exit 0 ;;
+    *) die "unknown option '$1' (see --help)" ;;
+  esac
+done
+
+[[ -n $DEBUGFS_ROOT ]] || DEBUGFS_ROOT=$SYSFS_ROOT/kernel/debug
+
+rd() { cat "$1" 2>/dev/null || true; }
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\r'/}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
+hz_to_mhz() {
+  local hz=$1
+  if [[ $hz =~ ^[0-9]+$ ]]; then
+    awk -v h="$hz" 'BEGIN {
+      s = sprintf("%.2f", h / 1000000.0)
+      sub(/0+$/, "", s)
+      sub(/\.$/, "", s)
+      print s
+    }'
+  else
+    echo "N/A"
+  fi
+}
+
+find_gpu_devfreq() {
+  local d
+  if [[ -d $SYSFS_ROOT/class/devfreq/17000000.gpu ]]; then
+    echo "$SYSFS_ROOT/class/devfreq/17000000.gpu"
+    return 0
+  fi
+  for d in "$SYSFS_ROOT"/class/devfreq/*gpu*; do
+    [[ -d $d ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+find_gpu_device_dir() {
+  local df=$1
+  if [[ -n $df && -d $df/device ]]; then
+    echo "$df/device"
+    return 0
+  fi
+  if [[ -d $SYSFS_ROOT/devices/platform/bus@0/17000000.gpu ]]; then
+    echo "$SYSFS_ROOT/devices/platform/bus@0/17000000.gpu"
+    return 0
+  fi
+  if [[ -d $SYSFS_ROOT/devices/platform/17000000.gpu ]]; then
+    echo "$SYSFS_ROOT/devices/platform/17000000.gpu"
+    return 0
+  fi
+  return 1
+}
+
+detect_cuda_version() {
+  local vj ver cand nvcc_out
+  for cand in "$CUDA_ROOT" $( ((CUDA_ROOT_EXPLICIT == 0)) && echo "/usr/local/cuda-12.2 /usr/local/cuda-12.6 /usr/local/cuda-12.9" ); do
+    vj="$cand/version.json"
+    if [[ -r $vj ]]; then
+      ver=$(awk -F'"' '
+        /"cuda"[[:space:]]*:/ { in_cuda=1; next }
+        in_cuda && /"version"[[:space:]]*:/ { print $4; exit }
+        in_cuda && /\}/ { in_cuda=0 }
+        /"version"[[:space:]]*:/ && !fallback { fallback=$4 }
+        END { if (fallback && !in_cuda) print fallback }
+      ' "$vj" 2>/dev/null || true)
+      if [[ -n $ver ]]; then
+        printf '%s' "$ver"
+        return 0
+      fi
+    fi
+    if [[ -x $cand/bin/nvcc ]]; then
+      nvcc_out=$("$cand/bin/nvcc" --version 2>/dev/null || true)
+      if [[ $nvcc_out =~ release[[:space:]]+([0-9]+\.[0-9]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+      fi
+    fi
+  done
+  if ((CUDA_ROOT_EXPLICIT == 0)) && command -v nvcc >/dev/null 2>&1; then
+    nvcc_out=$(nvcc --version 2>/dev/null || true)
+    if [[ $nvcc_out =~ release[[:space:]]+([0-9]+\.[0-9]+) ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  fi
+  printf 'N/A'
+}
+
+collect_ina_rails() {
+  local h name ch lbl mv ma mw
+  for h in "$SYSFS_ROOT"/class/hwmon/hwmon*; do
+    [[ -d $h ]] || continue
+    name=$(rd "$h/name")
+    [[ $name == ina3221 ]] || continue
+    for ch in 1 2 3; do
+      [[ -r $h/in${ch}_input && -r $h/curr${ch}_input ]] || continue
+      lbl=$(rd "$h/in${ch}_label")
+      [[ -n $lbl ]] || lbl="ch${ch}"
+      mv=$(rd "$h/in${ch}_input")
+      ma=$(rd "$h/curr${ch}_input")
+      [[ $mv =~ ^-?[0-9]+$ && $ma =~ ^-?[0-9]+$ ]] || continue
+      mw=$(awk -v v="$mv" -v c="$ma" 'BEGIN { printf "%.0f", (v * c) / 1000.0 }')
+      printf '%s|%s|%s|%s|%s\n' "$(basename "$h")" "$lbl" "$mv" "$ma" "$mw"
+    done
+  done
+}
+
+collect_thermals() {
+  local tz tt tv c
+  for tz in "$SYSFS_ROOT"/class/thermal/thermal_zone*; do
+    [[ -d $tz ]] || continue
+    tt=$(rd "$tz/type")
+    tv=$(rd "$tz/temp")
+    [[ $tv =~ ^-?[0-9]+$ ]] || continue
+    c=$(awk -v mc="$tv" 'BEGIN { printf "%.1f", mc / 1000.0 }')
+    printf '%s|%s|%s|%s\n' "$(basename "$tz")" "${tt:-unknown}" "$tv" "$c"
+  done
+}
+
+collect_gpu_procs() {
+  if command -v python3 >/dev/null 2>&1; then
+    PROC_ROOT="$PROC_ROOT" python3 - <<'PY'
+import os
+
+proc_root = os.environ["PROC_ROOT"]
+uid_map = {}
+try:
+    with open("/etc/passwd", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split(":")
+            if len(parts) >= 3:
+                uid_map[parts[2]] = parts[0]
+except OSError:
+    pass
+
+pids = [e for e in os.listdir(proc_root) if e.isdigit()]
+for pid in sorted(pids, key=int):
+    pdir = os.path.join(proc_root, pid)
+    fddir = os.path.join(pdir, "fd")
+    try:
+        fds = os.listdir(fddir)
+    except OSError:
+        continue
+    targets = []
+    for fd in fds:
+        try:
+            tgt = os.readlink(os.path.join(fddir, fd))
+        except OSError:
+            continue
+        if tgt.startswith("/dev/nvgpu") or tgt.startswith("/dev/nvmap"):
+            if tgt not in targets:
+                targets.append(tgt)
+    if not targets:
+        continue
+    comm = ""
+    try:
+        with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            comm = f.read().splitlines()[0] if f else ""
+    except OSError:
+        pass
+    uid = ""
+    rss_kb = 0
+    try:
+        with open(os.path.join(pdir, "status"), "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not comm and line.startswith("Name:"):
+                    comm = line.split(":", 1)[1].strip()
+                elif line.startswith("Uid:"):
+                    uid = line.split()[1]
+                elif line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_kb = int(parts[1])
+    except OSError:
+        pass
+    if not comm:
+        comm = "unknown"
+    user = "root" if uid == "0" else uid_map.get(uid, uid or "?")
+    rss_mib = rss_kb / 1024.0
+    rss_str = f"{rss_mib:.1f}".removesuffix(".0")
+    print(f"{pid}|{user}|{comm}|{rss_kb}|{rss_str}|{','.join(targets)}")
+PY
+    return 0
+  fi
+
+  local pdir pid fd target targets seen_list comm uid user rss_kb rss_mib line
+  for pdir in "$PROC_ROOT"/[0-9]*; do
+    [[ -d $pdir ]] || continue
+    pid=${pdir##*/}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    [[ -d $pdir/fd ]] || continue
+    targets=""
+    seen_list=""
+    for fd in "$pdir"/fd/*; do
+      [[ -L $fd ]] || continue
+      target=$(readlink "$fd" 2>/dev/null || true)
+      case $target in
+        /dev/nvgpu* | /dev/nvmap*)
+          if [[ ",$seen_list," != *",$target,"* ]]; then
+            seen_list="${seen_list:+$seen_list,}$target"
+            targets="$seen_list"
+          fi
+          ;;
+      esac
+    done
+    [[ -n $targets ]] || continue
+
+    comm=$(rd "$pdir/comm")
+    comm=${comm%%$'\n'*}
+    uid=""
+    rss_kb=0
+    if [[ -r $pdir/status ]]; then
+      while IFS= read -r line; do
+        case $line in
+          Name:*) [[ -n $comm ]] || { comm=${line#Name:}; comm=${comm##[[:space:]]}; } ;;
+          Uid:*)
+            read -r _ uid _ <<<"$line"
+            ;;
+          VmRSS:*)
+            if [[ $line =~ VmRSS:[[:space:]]*([0-9]+) ]]; then
+              rss_kb=${BASH_REMATCH[1]}
+            fi
+            ;;
+        esac
+      done <"$pdir/status"
+    fi
+    [[ -n $comm ]] || comm="unknown"
+    user="${uid:-?}"
+    if [[ ${uid:-} =~ ^[0-9]+$ ]]; then
+      if [[ $uid == 0 ]]; then
+        user="root"
+      else
+        local uname_lut=""
+        uname_lut=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null || true)
+        [[ -n $uname_lut ]] && user=$uname_lut
+      fi
+    fi
+    rss_mib=$(awk -v kb="$rss_kb" 'BEGIN {
+      s = sprintf("%.1f", kb / 1024.0)
+      sub(/\.0$/, "", s)
+      print s
+    }')
+    printf '%s|%s|%s|%s|%s|%s\n' "$pid" "$user" "$comm" "$rss_kb" "$rss_mib" "$targets"
+  done
+}
+
+# Populate snapshot globals for one sample
+gather_snapshot() {
+  SOC_NAME="NVIDIA Jetson AGX Xavier (Tegra194 / GV11B, sm_72)"
+  SHORT_NAME="NVIDIA Jetson AGX Xavier (GV11B)"
+  KERNEL_REL=$(rd "$PROC_ROOT/sys/kernel/osrelease")
+  KERNEL_REL=${KERNEL_REL%%$'\n'*}
+  if [[ -z $KERNEL_REL ]]; then
+    if [[ $PROC_ROOT == /proc ]]; then
+      KERNEL_REL=$(uname -r 2>/dev/null || echo "unknown")
+    else
+      KERNEL_REL="unknown"
+    fi
+  fi
+  CUDA_VER=$(detect_cuda_version)
+
+  GPU_DF=""
+  GPU_DEV=""
+  GPU_GOV="unavailable"
+  GPU_CUR_HZ=""
+  GPU_MIN_HZ=""
+  GPU_MAX_HZ=""
+  GPU_CUR_MHZ="N/A"
+  GPU_MIN_MHZ="N/A"
+  GPU_MAX_MHZ="N/A"
+  GPU_CTRL="unavailable"
+  GPU_RSTAT="unavailable"
+  GPU_RAILGATE="N/A"
+  GPU_ELPG="N/A"
+  GPU_LOAD_RAW=""
+  GPU_UTIL="N/A"
+
+  if GPU_DF=$(find_gpu_devfreq); then
+    GPU_GOV=$(rd "$GPU_DF/governor"); GPU_GOV=${GPU_GOV%%$'\n'*}
+    GPU_CUR_HZ=$(rd "$GPU_DF/cur_freq"); GPU_CUR_HZ=${GPU_CUR_HZ%%$'\n'*}
+    GPU_MIN_HZ=$(rd "$GPU_DF/min_freq"); GPU_MIN_HZ=${GPU_MIN_HZ%%$'\n'*}
+    GPU_MAX_HZ=$(rd "$GPU_DF/max_freq"); GPU_MAX_HZ=${GPU_MAX_HZ%%$'\n'*}
+    GPU_CUR_MHZ=$(hz_to_mhz "$GPU_CUR_HZ")
+    GPU_MIN_MHZ=$(hz_to_mhz "$GPU_MIN_HZ")
+    GPU_MAX_MHZ=$(hz_to_mhz "$GPU_MAX_HZ")
+  fi
+  if GPU_DEV=$(find_gpu_device_dir "$GPU_DF"); then
+    GPU_CTRL=$(rd "$GPU_DEV/power/control"); GPU_CTRL=${GPU_CTRL%%$'\n'*}
+    GPU_RSTAT=$(rd "$GPU_DEV/power/runtime_status"); GPU_RSTAT=${GPU_RSTAT%%$'\n'*}
+    GPU_RAILGATE=$(rd "$GPU_DEV/railgate_enable"); GPU_RAILGATE=${GPU_RAILGATE%%$'\n'*}
+    GPU_ELPG=$(rd "$GPU_DEV/elpg_enable"); GPU_ELPG=${GPU_ELPG%%$'\n'*}
+    [[ -n $GPU_CTRL ]] || GPU_CTRL="unavailable"
+    [[ -n $GPU_RSTAT ]] || GPU_RSTAT="unavailable"
+    [[ -n $GPU_RAILGATE ]] || GPU_RAILGATE="N/A"
+    [[ -n $GPU_ELPG ]] || GPU_ELPG="N/A"
+  fi
+
+  local lf
+  for lf in "${GPU_DEV:+$GPU_DEV/load}" "${GPU_DF:+$GPU_DF/load}" \
+            "$SYSFS_ROOT/devices/platform/17000000.gpu/load" \
+            "$SYSFS_ROOT/devices/platform/bus@0/17000000.gpu/load"; do
+    [[ -n $lf && -r $lf ]] || continue
+    GPU_LOAD_RAW=$(rd "$lf")
+    GPU_LOAD_RAW=${GPU_LOAD_RAW%%$'\n'*}
+    break
+  done
+  if [[ $GPU_LOAD_RAW =~ ^[0-9]+$ ]]; then
+    GPU_UTIL=$(awk -v l="$GPU_LOAD_RAW" 'BEGIN { printf "%.0f", (l > 100 ? l / 10.0 : l) }')
+  elif [[ $GPU_RSTAT == active || $GPU_RSTAT == suspended ]]; then
+    GPU_UTIL=$GPU_RSTAT
+  fi
+
+  EMC_HZ=""
+  EMC_MHZ="N/A"
+  local r
+  r=$(rd "$DEBUGFS_ROOT/bpmp/debug/clk/emc/rate"); r=${r%%$'\n'*}
+  if [[ $r =~ ^[0-9]+$ ]]; then
+    EMC_HZ=$r
+    EMC_MHZ=$(hz_to_mhz "$r")
+  else
+    r=$(rd "$DEBUGFS_ROOT/emc/min_rate"); r=${r%%$'\n'*}
+    if [[ $r =~ ^[0-9]+$ ]]; then
+      EMC_HZ=$r
+      EMC_MHZ=$(hz_to_mhz "$r")
+    fi
+  fi
+
+  RAILS=()
+  TOTAL_MW=0
+  GPU_RAIL_MW="N/A"
+  local line lbl mw
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    RAILS+=("$line")
+    IFS='|' read -r _ lbl _ _ mw <<<"$line"
+    TOTAL_MW=$((TOTAL_MW + mw))
+    if [[ $lbl == GPU ]]; then
+      GPU_RAIL_MW=$mw
+    fi
+  done < <(collect_ina_rails)
+  TOTAL_W=$(awk -v m="$TOTAL_MW" 'BEGIN { printf "%.2f", m / 1000.0 }')
+
+  THERMALS=()
+  GPU_TEMP_C="N/A"
+  local tz_type tz_c
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    THERMALS+=("$line")
+    IFS='|' read -r _ tz_type _ tz_c <<<"$line"
+    case ${tz_type,,} in
+      gpu-therm | gpu-thermal | *gpu*) GPU_TEMP_C=$tz_c ;;
+    esac
+  done < <(collect_thermals)
+
+  FAN_HWMON=""
+  FAN_PWM="N/A"
+  FAN_PWM_ENABLE="N/A"
+  FAN_PCT="N/A"
+  FAN_CUR_STATE="N/A"
+  FAN_MAX_STATE="N/A"
+  local h cd
+  for h in "$SYSFS_ROOT"/class/hwmon/hwmon*; do
+    [[ -d $h ]] || continue
+    [[ $(rd "$h/name") == pwmfan ]] || continue
+    FAN_HWMON=$(basename "$h")
+    FAN_PWM=$(rd "$h/pwm1"); FAN_PWM=${FAN_PWM%%$'\n'*}
+    FAN_PWM_ENABLE=$(rd "$h/pwm1_enable"); FAN_PWM_ENABLE=${FAN_PWM_ENABLE%%$'\n'*}
+    if [[ $FAN_PWM =~ ^[0-9]+$ ]]; then
+      FAN_PCT=$(awk -v p="$FAN_PWM" 'BEGIN { printf "%.0f", (p / 255.0) * 100.0 }')
+    fi
+    break
+  done
+  for cd in "$SYSFS_ROOT"/class/thermal/cooling_device*; do
+    [[ -d $cd ]] || continue
+    [[ $(rd "$cd/type") == pwm-fan ]] || continue
+    FAN_CUR_STATE=$(rd "$cd/cur_state"); FAN_CUR_STATE=${FAN_CUR_STATE%%$'\n'*}
+    FAN_MAX_STATE=$(rd "$cd/max_state"); FAN_MAX_STATE=${FAN_MAX_STATE%%$'\n'*}
+    if [[ $FAN_PCT == N/A && $FAN_CUR_STATE =~ ^[0-9]+$ && $FAN_MAX_STATE =~ ^[0-9]+$ && $FAN_MAX_STATE -gt 0 ]]; then
+      FAN_PCT=$(awk -v c="$FAN_CUR_STATE" -v m="$FAN_MAX_STATE" 'BEGIN { printf "%.0f", (c / m) * 100.0 }')
+    fi
+    break
+  done
+
+  MEM_TOTAL_KB=0 MEM_AVAIL_KB=0 CMA_TOTAL_KB=0 CMA_FREE_KB=0
+  if [[ -r $PROC_ROOT/meminfo ]]; then
+    while IFS= read -r line; do
+      case $line in
+        MemTotal:*) [[ $line =~ ([0-9]+) ]] && MEM_TOTAL_KB=${BASH_REMATCH[1]} ;;
+        MemAvailable:*) [[ $line =~ ([0-9]+) ]] && MEM_AVAIL_KB=${BASH_REMATCH[1]} ;;
+        CmaTotal:*) [[ $line =~ ([0-9]+) ]] && CMA_TOTAL_KB=${BASH_REMATCH[1]} ;;
+        CmaFree:*) [[ $line =~ ([0-9]+) ]] && CMA_FREE_KB=${BASH_REMATCH[1]} ;;
+      esac
+    done <"$PROC_ROOT/meminfo"
+  fi
+  MEM_TOTAL_MIB=$((MEM_TOTAL_KB / 1024))
+  MEM_AVAIL_MIB=$((MEM_AVAIL_KB / 1024))
+  CMA_TOTAL_MIB=$((CMA_TOTAL_KB / 1024))
+  CMA_FREE_MIB=$((CMA_FREE_KB / 1024))
+
+  PROCS=()
+  while IFS= read -r line; do
+    [[ -n $line ]] && PROCS+=("$line")
+  done < <(collect_gpu_procs)
+}
+
+render_table() {
+  local ts
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")
+  printf '+------------------------------------------------------------------------------+\n'
+  printf '| %-76s |\n' "XAVIER-SMI  $ts"
+  printf '| %-44s | %-29s |\n' "$SOC_NAME" "Kernel: $KERNEL_REL"
+  printf '| %-44s | %-29s |\n' "CUDA Version: $CUDA_VER" "EMC: ${EMC_MHZ} MHz"
+  printf '+------------------------------------------------------------------------------+\n'
+  printf '| GPU Devfreq : cur=%s MHz  min=%s MHz  max=%s MHz  gov=%s\n' \
+    "$GPU_CUR_MHZ" "$GPU_MIN_MHZ" "$GPU_MAX_MHZ" "${GPU_GOV:-unavailable}"
+  printf '| GPU Power   : control=%s  status=%s  railgate=%s  elpg=%s\n' \
+    "$GPU_CTRL" "$GPU_RSTAT" "$GPU_RAILGATE" "$GPU_ELPG"
+  printf '| Memory      : %s / %s MiB avail  |  CMA: %s / %s MiB free\n' \
+    "$MEM_AVAIL_MIB" "$MEM_TOTAL_MIB" "$CMA_FREE_MIB" "$CMA_TOTAL_MIB"
+  printf '| Fan         : pwmfan(%s) pwm1=%s (%s%%)  cooling=%s/%s\n' \
+    "${FAN_HWMON:-none}" "$FAN_PWM" "$FAN_PCT" "$FAN_CUR_STATE" "$FAN_MAX_STATE"
+  printf '+------------------------------------------------------------------------------+\n'
+  printf '| Power Rails (INA3221)                                  TOTAL: %6s W       |\n' "$TOTAL_W"
+  if ((${#RAILS[@]})); then
+    local line hm lbl mv ma mw
+    for line in "${RAILS[@]}"; do
+      IFS='|' read -r hm lbl mv ma mw <<<"$line"
+      printf '|   %-8s %-8s %6s mV  %5s mA  %6s mW\n' "$hm" "$lbl" "$mv" "$ma" "$mw"
+    done
+  else
+    printf '|   (no ina3221 sensors found)\n'
+  fi
+  printf '+------------------------------------------------------------------------------+\n'
+  printf '| Thermals\n'
+  if ((${#THERMALS[@]})); then
+    local line z t mc c
+    for line in "${THERMALS[@]}"; do
+      IFS='|' read -r z t mc c <<<"$line"
+      printf '|   %-14s %-18s %6s C\n' "$z" "$t" "$c"
+    done
+  else
+    printf '|   (no thermal zones found)\n'
+  fi
+  printf '+------------------------------------------------------------------------------+\n'
+  printf '| GPU Processes (/dev/nvgpu*, /dev/nvmap)\n'
+  if ((${#PROCS[@]})); then
+    printf '|   %-7s %-10s %-18s %-8s %s\n' "PID" "USER" "COMMAND" "RSS_MiB" "DEVICES"
+    local line pid user comm _ rss_mib targets
+    for line in "${PROCS[@]}"; do
+      IFS='|' read -r pid user comm _ rss_mib targets <<<"$line"
+      printf '|   %-7s %-10s %-18s %-8s %s\n' "$pid" "$user" "$comm" "$rss_mib" "$targets"
+    done
+  else
+    printf '|   (no active GPU processes)\n'
+  fi
+  printf '+------------------------------------------------------------------------------+\n'
+}
+
+json_num_or_null() {
+  local v=$1
+  if [[ $v =~ ^-?[0-9]+([.][0-9]+)?$ ]]; then
+    printf '%s' "$v"
+  else
+    printf 'null'
+  fi
+}
+
+render_json() {
+  local i=0 line
+  printf '{'
+  printf '"soc":"%s",' "$(json_escape "$SOC_NAME")"
+  printf '"kernel":"%s",' "$(json_escape "$KERNEL_REL")"
+  printf '"cuda_version":"%s",' "$(json_escape "$CUDA_VER")"
+  printf '"gpu":{"governor":"%s","cur_hz":%s,"min_hz":%s,"max_hz":%s,"cur_mhz":%s,"min_mhz":%s,"max_mhz":%s,"power_control":"%s","runtime_status":"%s","railgate":"%s","elpg":"%s","utilization":"%s"},' \
+    "$(json_escape "${GPU_GOV:-unavailable}")" \
+    "$(json_num_or_null "$GPU_CUR_HZ")" "$(json_num_or_null "$GPU_MIN_HZ")" "$(json_num_or_null "$GPU_MAX_HZ")" \
+    "$(json_num_or_null "$GPU_CUR_MHZ")" "$(json_num_or_null "$GPU_MIN_MHZ")" "$(json_num_or_null "$GPU_MAX_MHZ")" \
+    "$(json_escape "$GPU_CTRL")" "$(json_escape "$GPU_RSTAT")" "$(json_escape "$GPU_RAILGATE")" "$(json_escape "$GPU_ELPG")" "$(json_escape "$GPU_UTIL")"
+  printf '"emc":{"rate_hz":%s,"rate_mhz":%s},' "$(json_num_or_null "$EMC_HZ")" "$(json_num_or_null "$EMC_MHZ")"
+  printf '"power":{"total_mw":%s,"total_w":%s,"gpu_mw":%s,"rails":[' "$TOTAL_MW" "$TOTAL_W" "$(json_num_or_null "$GPU_RAIL_MW")"
+  i=0
+  local hm lbl mv ma mw
+  for line in "${RAILS[@]}"; do
+    IFS='|' read -r hm lbl mv ma mw <<<"$line"
+    ((i++)) && printf ','
+    printf '{"hwmon":"%s","label":"%s","mv":%s,"ma":%s,"mw":%s}' \
+      "$(json_escape "$hm")" "$(json_escape "$lbl")" "$mv" "$ma" "$mw"
+  done
+  printf ']},'
+  printf '"thermals":['
+  i=0
+  local z t mc c
+  for line in "${THERMALS[@]}"; do
+    IFS='|' read -r z t mc c <<<"$line"
+    ((i++)) && printf ','
+    printf '{"zone":"%s","type":"%s","mc":%s,"c":%s}' \
+      "$(json_escape "$z")" "$(json_escape "$t")" "$mc" "$c"
+  done
+  printf '],'
+  printf '"fan":{"hwmon":"%s","pwm1":%s,"pwm1_enable":%s,"speed_pct":%s,"cur_state":%s,"max_state":%s},' \
+    "$(json_escape "$FAN_HWMON")" "$(json_num_or_null "$FAN_PWM")" "$(json_num_or_null "$FAN_PWM_ENABLE")" \
+    "$(json_num_or_null "$FAN_PCT")" "$(json_num_or_null "$FAN_CUR_STATE")" "$(json_num_or_null "$FAN_MAX_STATE")"
+  printf '"memory":{"mem_total_kb":%s,"mem_available_kb":%s,"mem_total_mib":%s,"mem_available_mib":%s,"cma_total_kb":%s,"cma_free_kb":%s,"cma_total_mib":%s,"cma_free_mib":%s},' \
+    "$MEM_TOTAL_KB" "$MEM_AVAIL_KB" "$MEM_TOTAL_MIB" "$MEM_AVAIL_MIB" \
+    "$CMA_TOTAL_KB" "$CMA_FREE_KB" "$CMA_TOTAL_MIB" "$CMA_FREE_MIB"
+  printf '"processes":['
+  i=0
+  local pid user comm rkb rmib targets
+  for line in "${PROCS[@]}"; do
+    IFS='|' read -r pid user comm rkb rmib targets <<<"$line"
+    ((i++)) && printf ','
+    printf '{"pid":%s,"user":"%s","comm":"%s","rss_kb":%s,"rss_mib":%s,"fds":"%s"}' \
+      "$pid" "$(json_escape "$user")" "$(json_escape "$comm")" "$rkb" "$rmib" "$(json_escape "$targets")"
+  done
+  printf ']}\n'
+}
+
+query_field_val() {
+  local field=$1 with_units=$2 val="" unit=""
+  case $field in
+    name) val=$SHORT_NAME ;;
+    clocks.gr) val=$GPU_CUR_MHZ; unit=" MHz" ;;
+    clocks.max.gr) val=$GPU_MAX_MHZ; unit=" MHz" ;;
+    clocks.mem) val=$EMC_MHZ; unit=" MHz" ;;
+    power.draw) val=$TOTAL_W; unit=" W" ;;
+    power.gpu_mw) val=$GPU_RAIL_MW; unit=" mW" ;;
+    temperature.gpu) val=$GPU_TEMP_C; unit=" C" ;;
+    fan.speed) val=$FAN_PCT; unit=" %" ;;
+    memory.total) val=$MEM_TOTAL_MIB; unit=" MiB" ;;
+    memory.free) val=$MEM_AVAIL_MIB; unit=" MiB" ;;
+    cma.free) val=$CMA_FREE_MIB; unit=" MiB" ;;
+    utilization.gpu_active)
+      val=$GPU_UTIL
+      if [[ $val =~ ^[0-9]+$ ]]; then unit=" %"; fi
+      ;;
+    *) die "unknown --query-gpu field '$field'" ;;
+  esac
+  if ((with_units)) && [[ $val != "N/A" && -n $unit ]]; then
+    printf '%s%s' "$val" "$unit"
+  else
+    printf '%s' "$val"
+  fi
+}
+
+render_query() {
+  local show_header=0 with_units=0
+  if [[ -n $FORMAT ]]; then
+    local tok has_csv=0 noheader=0 nounits=0
+    local IFS=,
+    for tok in $FORMAT; do
+      case $tok in
+        csv) has_csv=1 ;;
+        noheader) noheader=1 ;;
+        nounits) nounits=1 ;;
+        *) die "unknown --format token '$tok'" ;;
+      esac
+    done
+    ((has_csv)) || die "--format must include csv (got '$FORMAT')"
+    ((noheader == 0)) && show_header=1
+    ((nounits == 0)) && with_units=1
+  fi
+
+  local -a fields=() vals=()
+  local f
+  local IFS=,
+  read -ra fields <<<"$QUERY_FIELDS"
+  ((${#fields[@]})) || die "--query-gpu needs at least one field"
+
+  if ((show_header)); then
+    local hdr=""
+    for f in "${fields[@]}"; do
+      f=${f##[[:space:]]}; f=${f%%[[:space:]]}
+      hdr+="${hdr:+, }$f"
+    done
+    printf '%s\n' "$hdr"
+  fi
+
+  for f in "${fields[@]}"; do
+    f=${f##[[:space:]]}; f=${f%%[[:space:]]}
+    vals+=("$(query_field_val "$f" "$with_units")")
+  done
+  local out="" v
+  for v in "${vals[@]}"; do
+    out+="${out:+, }$v"
+  done
+  printf '%s\n' "$out"
+}
+
+case $MODE in
+  table)
+    gather_snapshot
+    render_table
+    ;;
+  json)
+    gather_snapshot
+    render_json
+    ;;
+  query)
+    gather_snapshot
+    render_query
+    ;;
+  watch)
+    local_i=0
+    while :; do
+      local_i=$((local_i + 1))
+      [[ -t 1 ]] && printf '\033[H\033[2J'
+      gather_snapshot
+      render_table
+      if ((WATCH_COUNT > 0 && local_i >= WATCH_COUNT)); then
+        break
+      fi
+      sleep "$WATCH_SECS"
+    done
+    ;;
+esac

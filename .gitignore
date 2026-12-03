@@ -1,0 +1,3 @@
+*.o
+xavier-nvcodec
+__pycache__/
